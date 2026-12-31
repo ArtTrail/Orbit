@@ -18,6 +18,9 @@ namespace ArtTrail.Orbit {
         public const string HelloPath = "/orbit/v1/hello";
         public const string CapabilitiesPath = "/orbit/v1/capabilities";
         public const string CallPath = "/orbit/v1/call";
+        /// <summary>LAN only: exchange a pairing code for a token; give a pairing up.</summary>
+        public const string PairPath = "/orbit/v1/pair";
+        public const string UnpairPath = "/orbit/v1/unpair";
         public const string TokenHeader = "X-Orbit-Token";
 
         /// <summary>camelCase JSON, as on the wire.</summary>

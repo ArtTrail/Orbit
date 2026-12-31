@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -27,7 +28,9 @@ namespace ArtTrail.Orbit {
         /// <param name="self">This app (sent with every call).</param>
         /// <param name="registry">The Orbit file (null = the default one).</param>
         /// <param name="timeout">How long one request may take before the app counts as not answering.</param>
-        public OrbitClient(OrbitAppInfo self, OrbitRegistry? registry = null, TimeSpan? timeout = null) {
+        /// <param name="lanOptions">LAN ports (null = the protocol's).</param>
+        public OrbitClient(OrbitAppInfo self, OrbitRegistry? registry = null, TimeSpan? timeout = null, OrbitLanOptions? lanOptions = null) {
+            this.lanOptions = lanOptions ?? new OrbitLanOptions();
             this.self = self;
             this.registry = registry ?? new OrbitRegistry();
             http = new HttpClient(new SocketsHttpHandler { UseProxy = false, PooledConnectionLifetime = TimeSpan.Zero }) {
@@ -55,6 +58,139 @@ namespace ArtTrail.Orbit {
             var peer = new OrbitPeer(this, name, new Uri($"http://127.0.0.1:{entry.Port}"), registry.GetOrCreateToken());
             await peer.LoadAsync(ct).ConfigureAwait(false);
             return peer;
+        }
+
+        // ---- Other computers (LAN) ----
+
+        private static readonly TimeSpan LanConnectTimeout = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan FindTime = TimeSpan.FromSeconds(2);
+        private readonly OrbitLanOptions lanOptions;
+        private readonly List<HttpClient> lanHttp = new();
+
+        /// <summary>The pairings of this computer.</summary>
+        public OrbitLanStore Lan => new(registry);
+
+        /// <summary>Apps on the local network that answer other computers.</summary>
+        /// <param name="appId">Only this app; null = all.</param>
+        public Task<List<OrbitFound>> FindAsync(string? appId, CancellationToken ct) => OrbitFinder.FindAsync(appId, null, FindTime, lanOptions, null, ct);
+
+        /// <summary>
+        /// Pair with the computer at <paramref name="address"/> (host name or IP address, with :port if the network
+        /// query is blocked), using the code <paramref name="appId"/> shows there. Replaces an earlier pairing with it.
+        /// </summary>
+        public async Task<OrbitComputer> PairAsync(string address, string appId, string displayName, string code, CancellationToken ct) {
+            string? clean = OrbitLanCrypto.CleanCode(code);
+            if (clean == null) { throw new OrbitException(OrbitFailure.Refused, $"The pairing code is 10 letters and digits, as {displayName} shows it."); }
+            var (host, port) = SplitAddress(address);
+            if (host.Length == 0) { throw new OrbitException(OrbitFailure.Refused, "Enter the other computer's name or IP address."); }
+            if (port == 0) {
+                var found = await OrbitFinder.FindAsync(appId, host, FindTime, lanOptions, null, ct).ConfigureAwait(false);
+                var there = await AddressesAsync(host, ct).ConfigureAwait(false);
+                // A name this network can't look up may still be one that answered.
+                if (there.Count == 0 && found.FirstOrDefault(f => f.Machine.Equals(host, StringComparison.OrdinalIgnoreCase)) is { } named) { host = named.Address; port = named.Port; }
+                else { port = found.FirstOrDefault(f => there.Contains(f.Address))?.Port ?? lanOptions.FirstPort; }
+            }
+            string seen = "";
+            using var web = NewLanHttp(fp => { seen = fp; return true; });     // not trusted yet: the proofs below decide
+            var peer = new OrbitPeer(this, $"{displayName} on {host}", LanUri(host, port), "") { Http = web };
+            // A first request only to see the certificate, since the proof has to name it.
+            try { await SendAsync(peer, HttpMethod.Get, OrbitProtocol.HelloPath, null, ct).ConfigureAwait(false); }
+            catch (OrbitException ex) when (ex.Failure == OrbitFailure.Unauthorized) { }
+            string expected = seen;
+            byte[] key = await Task.Run(() => OrbitLanCrypto.PairingKey(clean, expected), ct).ConfigureAwait(false);
+            string nonce = OrbitLanCrypto.NewToken();
+            Lan.SetAsideIfDamaged();     // pairing anew is what mends it
+            string previous = Lan.Computers.FirstOrDefault(x => x.Fingerprint == expected) is { } before ? OrbitLanCrypto.TokenHash(before.Token) : "";
+            using var pinned = NewLanHttp(fp => fp == expected);
+            peer.Http = pinned;
+            string body = await SendAsync(peer, HttpMethod.Post, OrbitProtocol.PairPath, JsonSerializer.Serialize(new OrbitPairRequest {
+                Machine = self.Machine, Nonce = nonce, Previous = previous, Proof = OrbitLanCrypto.Proof(key, "caller", expected, nonce, self.Machine, previous),
+            }, OrbitProtocol.Json), ct).ConfigureAwait(false);
+            OrbitPairReply? r; OrbitReply? no;
+            try { r = JsonSerializer.Deserialize<OrbitPairReply>(body, OrbitProtocol.Json); no = JsonSerializer.Deserialize<OrbitReply>(body, OrbitProtocol.Json); }
+            catch (JsonException ex) { throw new OrbitException(OrbitFailure.BadReply, $"{peer.Name}'s Orbit reply could not be read.", inner: ex); }
+            if (no?.Error != null) { throw new OrbitException(OrbitFailure.Refused, no.Error.Message, no.Error.Code); }
+            if (r == null || r.Token.Length == 0 || !OrbitLanCrypto.Same(r.Proof, OrbitLanCrypto.Proof(key, "answerer", expected, nonce, r.Token, r.Machine))) {
+                throw new OrbitException(OrbitFailure.BadReply, $"{peer.Name} could not prove that it knows the pairing code, so it was not paired.");
+            }
+            var c = new OrbitComputer { Machine = r.Machine, Fingerprint = expected, Address = host, Token = r.Token, PairedUtc = DateTime.UtcNow };
+            c.Ports[appId] = port;
+            Lan.Update(d => { d.Computers.RemoveAll(x => x.Fingerprint == expected); d.Computers.Add(c); });
+            return c;
+        }
+
+        /// <summary>End the pairing. The other computer is told if it answers; it is forgotten here in any case.
+        /// False = it could not be told, so it still lists this one.</summary>
+        public async Task<bool> UnpairAsync(OrbitComputer computer, string appId, string displayName, CancellationToken ct) {
+            bool told = false;
+            try {
+                var peer = await ConnectLanAsync(computer, appId, displayName, ct).ConfigureAwait(false);
+                await SendAsync(peer, HttpMethod.Post, OrbitProtocol.UnpairPath, "{}", ct).ConfigureAwait(false);
+                told = true;
+            } catch (OrbitException ex) { told = ex.Failure == OrbitFailure.Unauthorized; }
+            Lan.RemoveComputer(computer.Fingerprint);
+            return told;
+        }
+
+        /// <summary>
+        /// Connect to <paramref name="appId"/> on a paired computer. If it isn't where it was last time (a new address
+        /// or port), it is looked for on the network. It can't be started from here.
+        /// </summary>
+        public async Task<OrbitPeer> ConnectLanAsync(OrbitComputer computer, string appId, string displayName, CancellationToken ct) {
+            string name = $"{displayName} on {computer.Machine}";
+            bool other = false;
+            var web = NewLanHttp(fp => { bool ok = fp == computer.Fingerprint; other |= !ok; return ok; });
+            lock (lanHttp) { lanHttp.Add(web); }
+
+            async Task<OrbitPeer?> Try(string host, int port) {
+                var peer = new OrbitPeer(this, name, LanUri(host, port), computer.Token) { Http = web };
+                try { await peer.LoadAsync(ct).ConfigureAwait(false); }
+                catch (OrbitException ex) when (ex.Failure == OrbitFailure.NotAnswering) { return null; }
+                // Another app of that computer may have the port now.
+                return peer.Hello.AppId.Equals(appId, StringComparison.OrdinalIgnoreCase) ? peer : null;
+            }
+
+            if (computer.Address.Length > 0 && computer.Ports.TryGetValue(appId, out int last) && await Try(computer.Address, last).ConfigureAwait(false) is { } p) { return p; }
+            bool otherThere = other;
+            var found = await OrbitFinder.FindAsync(appId, computer.Address.Length > 0 ? computer.Address : null, FindTime, lanOptions, computer.Fingerprint, ct).ConfigureAwait(false);
+            // Any device can claim to be that computer; only the real one has its certificate. All at once, so false
+            // ones that don't answer cost no extra time.
+            var tries = found.Take(32).Select(f => (Found: f, Peer: Try(f.Address, f.Port))).ToList();
+            await Task.WhenAll(tries.Select(t => t.Peer)).ConfigureAwait(false);
+            foreach (var (f, peer) in tries) {
+                if (await peer.ConfigureAwait(false) is not { } q) { continue; }
+                try {
+                    Lan.Update(d => {
+                        if (d.Computers.FirstOrDefault(x => x.Fingerprint == computer.Fingerprint) is { } x) { x.Address = f.Address; x.Ports[appId] = f.Port; }
+                    });
+                } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }     // found again next time
+                return q;
+            }
+            throw new OrbitException(OrbitFailure.NotAnswering, otherThere
+                ? $"The computer at {computer.Address} is not the {computer.Machine} this one was paired with (its Orbit key is different). If it was reinstalled, pair again."
+                : $"{name} isn't answering on Orbit. Check that the computer is on, that {displayName} is open there with Orbit connections from other computers allowed, and that its firewall lets it through.");
+        }
+
+        private HttpClient NewLanHttp(Func<string, bool> accept) => new(new SocketsHttpHandler {
+            UseProxy = false, AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.Zero, ConnectTimeout = http.Timeout < LanConnectTimeout ? http.Timeout : LanConnectTimeout,
+            SslOptions = new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = (_, cert, _, _) => cert != null && accept(OrbitLanCrypto.Fingerprint(cert)) },
+        }) { Timeout = http.Timeout };
+
+        private static Uri LanUri(string host, int port) => new UriBuilder("https", host, port).Uri;
+
+        /// <summary>"OBS-PC", "192.168.1.20" or either with ":47611"; port 0 = none given.</summary>
+        internal static (string Host, int Port) SplitAddress(string? address) {
+            string a = (address ?? "").Trim().TrimStart('\\').TrimEnd('/');
+            int c = a.LastIndexOf(':');
+            if (c > 0 && a.IndexOf(':') == c && int.TryParse(a[(c + 1)..], out int port) && port is > 0 and <= 65535) { return Check(a[..c], port); }
+            return Check(a, 0);
+            static (string, int) Check(string h, int p) => Uri.CheckHostName(h) is UriHostNameType.Dns or UriHostNameType.IPv4
+                ? (h, p) : h.Length == 0 ? ("", 0) : throw new OrbitException(OrbitFailure.Refused, $"'{h}' is not a computer name or IP address.");
+        }
+
+        private static async Task<HashSet<string>> AddressesAsync(string host, CancellationToken ct) {
+            try { return (await System.Net.Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false)).Select(x => x.ToString()).ToHashSet(); }
+            catch (SocketException) { return new HashSet<string>(); }
         }
 
         private async Task<OrbitAppEntry?> StartAndWaitAsync(string appId, string displayName, TimeSpan wait, CancellationToken ct) {
@@ -118,7 +254,7 @@ namespace ArtTrail.Orbit {
             if (jsonBody != null) { msg.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json"); }
             HttpResponseMessage resp;
             try {
-                resp = await http.SendAsync(msg, ct).ConfigureAwait(false);
+                resp = await (peer.Http ?? http).SendAsync(msg, ct).ConfigureAwait(false);
             } catch (OperationCanceledException) when (!ct.IsCancellationRequested) {
                 throw new OrbitException(OrbitFailure.NotAnswering, $"{peer.Name} isn't answering on Orbit (no reply within {http.Timeout.TotalSeconds:0} s).");
             } catch (HttpRequestException ex) {
@@ -127,7 +263,9 @@ namespace ArtTrail.Orbit {
             using (resp) {
                 string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 if ((int)resp.StatusCode == 401) {
-                    throw new OrbitException(OrbitFailure.Unauthorized, $"{peer.Name} did not accept this app's Orbit token.", OrbitErrorCodes.Unauthorized);
+                    throw new OrbitException(OrbitFailure.Unauthorized, peer.Http != null
+                        ? $"{peer.Name} is no longer paired with this computer. Pair them again."
+                        : $"{peer.Name} did not accept this app's Orbit token.", OrbitErrorCodes.Unauthorized);
                 }
                 return body;
             }
@@ -141,7 +279,10 @@ namespace ArtTrail.Orbit {
             return e is SocketException se ? se.SocketErrorCode.ToString() : e.Message;
         }
 
-        public void Dispose() => http.Dispose();
+        public void Dispose() {
+            http.Dispose();
+            lock (lanHttp) { foreach (var h in lanHttp) { h.Dispose(); } lanHttp.Clear(); }
+        }
     }
 
     /// <summary>A connected app: its hello, its capabilities, and <see cref="CallAsync"/>.</summary>
@@ -150,6 +291,8 @@ namespace ArtTrail.Orbit {
         public string Name { get; private set; }
         internal Uri BaseUri { get; }
         internal string Token { get; }
+        /// <summary>For another computer: checks its certificate. Null = this PC.</summary>
+        internal HttpClient? Http { get; set; }
         public OrbitHello Hello { get; private set; } = new();
         public IReadOnlyList<OrbitCapability> Capabilities { get; private set; } = Array.Empty<OrbitCapability>();
 

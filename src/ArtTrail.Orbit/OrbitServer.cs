@@ -5,8 +5,11 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -21,6 +24,8 @@ namespace ArtTrail.Orbit {
         public int Version { get; init; }
         public OrbitAppInfo? Caller { get; init; }
         public JsonObject Args { get; init; } = new();
+        /// <summary>For a call from another computer: the id of its pairing (<see cref="OrbitLanClient.Id"/>). Null = this one.</summary>
+        public string? PairedId { get; init; }
 
         /// <summary>The arguments as a typed object (camelCase JSON). Bad JSON becomes a bad_args reply.</summary>
         public T ArgsAs<T>() {
@@ -33,7 +38,7 @@ namespace ArtTrail.Orbit {
         }
 
         /// <summary>"LiveCalibration 1.0.0 on ASTROPC", for logs.</summary>
-        public string CallerText => Caller == null ? "an unnamed caller" : $"{Caller.Name} {Caller.Version} on {Caller.Machine}";
+        public string CallerText => Caller == null ? "an unnamed caller" : OrbitText.OneLine($"{Caller.Name} {Caller.Version} on {Caller.Machine}");
     }
 
     /// <summary>
@@ -44,6 +49,9 @@ namespace ArtTrail.Orbit {
     /// The HTTP handling is deliberately small (one request per connection, JSON only, size limits) and runs
     /// on a plain socket rather than HttpListener, so the same code can later be wrapped in TLS for LAN
     /// connections without needing admin rights for a certificate binding.
+    ///
+    /// <see cref="StartLan"/> also answers other computers: the same requests, over TLS, on a port of its own, from
+    /// computers paired with a code (<see cref="OpenPairing"/>) only.
     /// </summary>
     public sealed class OrbitServer : IAsyncDisposable {
 
@@ -71,9 +79,12 @@ namespace ArtTrail.Orbit {
         /// <param name="log">Where to write one line per request (the app's session/activity log).</param>
         /// <param name="exePath">This app's executable, recorded so callers on the same PC can start it.
         /// Null = the current process's main module.</param>
-        public OrbitServer(OrbitAppInfo self, OrbitRegistry? registry = null, Action<string>? log = null, string? exePath = null) {
+        /// <param name="lanOptions">LAN ports (null = the protocol's).</param>
+        public OrbitServer(OrbitAppInfo self, OrbitRegistry? registry = null, Action<string>? log = null, string? exePath = null, OrbitLanOptions? lanOptions = null) {
             this.self = self;
             this.registry = registry ?? new OrbitRegistry();
+            this.lanOptions = lanOptions ?? new OrbitLanOptions();
+            Lan = new OrbitLanStore(this.registry);
             this.log = log ?? (_ => { });
             this.exePath = exePath ?? Environment.ProcessPath;
         }
@@ -114,7 +125,238 @@ namespace ArtTrail.Orbit {
             log($"Orbit: listening on 127.0.0.1:{Port} ({handlers.Count} capabilities)");
         }
 
+        // ---- Other computers (LAN) ----
+
+        private const int MaxLanConnections = 64;
+        /// <summary>So one device can't take every place.</summary>
+        private const int MaxPerAddress = 8;
+        /// <summary>Per step until a caller has shown who it is.</summary>
+        private static readonly TimeSpan LanReadTimeout = TimeSpan.FromSeconds(5);
+        private const int PairingTries = 5;
+
+        private sealed class LanSide {
+            public required TcpListener Listener;
+            public required X509Certificate2 Certificate;
+            public required string Fingerprint;
+            public required int Port;
+            public readonly CancellationTokenSource Stop = new();
+            private readonly Dictionary<IPAddress, int> open = new();
+            private int total;
+            public bool Enter(IPAddress from) {
+                lock (open) {
+                    int n = open.GetValueOrDefault(from);
+                    if (n >= MaxPerAddress || total >= MaxLanConnections) { return false; }
+                    open[from] = n + 1; total++;
+                    return true;
+                }
+            }
+            public void Leave(IPAddress from) {
+                lock (open) { total--; if (--open[from] == 0) { open.Remove(from); } }
+            }
+            public OrbitResponder? Responder;
+            public Task? Loop;
+        }
+
+        private sealed class Pairing {
+            public required byte[] Key;
+            public required DateTime UntilUtc;
+            public int TriesLeft = PairingTries;
+        }
+
+        private readonly OrbitLanOptions lanOptions;
+        private readonly object lanGate = new();
+        private LanSide? lan;
+        private Pairing? pairing;
+
+        /// <summary>The pairings of this computer.</summary>
+        public OrbitLanStore Lan { get; }
+        public bool IsLanRunning => lan != null;
+        /// <summary>Port other computers use; 0 when LAN is off.</summary>
+        public int LanPort => lan?.Port ?? 0;
+        /// <summary>A pairing ended: true = a computer was paired (its name), false = the code was closed after
+        /// too many wrong tries. Raised on any thread.</summary>
+        public event Action<bool, string>? PairingEnded;
+        /// <summary>A paired computer ended its pairing (the id it had). Raised on any thread.</summary>
+        public event Action<string>? Unpaired;
+
+        /// <summary>
+        /// Also answer paired computers on the local network. Keeps the port it had last time if that is free.
+        /// Windows asks the user about the firewall the first time an app listens like this.
+        /// </summary>
+        public void StartLan() {
+            if (lan != null) { return; }
+            if (Lan.SetAsideIfDamaged() is { } bad) {
+                log($"Orbit: the file with this computer's pairings was damaged, so all computers have to be paired again. The damaged file was kept as {bad}.");
+            }
+            var cert = Lan.Certificate();
+            Lan.Read().Ports.TryGetValue(self.AppId, out int last);
+            TcpListener? l = null;
+            foreach (int port in Enumerable.Range(lanOptions.FirstPort, lanOptions.PortCount).Prepend(last).Where(x => x is > 0 and <= 65535)) {
+                var t = new TcpListener(lanOptions.Listen, port);
+                // Without this, on Windows another program could listen on the same port and take the calls.
+                if (OperatingSystem.IsWindows()) { t.ExclusiveAddressUse = true; }
+                try { t.Start(); l = t; break; } catch (SocketException) { t.Stop(); }
+            }
+            if (l == null) { cert.Dispose(); throw new IOException($"No free network port between {lanOptions.FirstPort} and {lanOptions.FirstPort + lanOptions.PortCount - 1}."); }
+            var side = new LanSide { Listener = l, Certificate = cert, Fingerprint = OrbitLanCrypto.Fingerprint(cert), Port = ((IPEndPoint)l.LocalEndpoint).Port };
+            try { if (side.Port != last) { Lan.Update(d => d.Ports[self.AppId] = side.Port); } } catch { l.Stop(); cert.Dispose(); throw; }
+            try {
+                side.Responder = new OrbitResponder(lanOptions, () => new OrbitFound {
+                    AppId = self.AppId, Name = self.Name, Version = self.Version, Machine = self.Machine, Port = side.Port, Fingerprint = side.Fingerprint,
+                });
+            } catch (SocketException ex) {
+                log($"Orbit: other computers can't find this one by themselves ({ex.SocketErrorCode}); they can still connect to its address with port {side.Port}.");
+            }
+            lan = side;
+            side.Loop = Task.Run(() => LanLoop(side));
+            log($"Orbit: answering paired computers on port {side.Port}");
+        }
+
+        public async Task StopLanAsync() {
+            var side = lan;
+            if (side == null) { return; }
+            lan = null;
+            ClosePairing();
+            side.Stop.Cancel();
+            side.Responder?.Dispose();
+            try { side.Listener.Stop(); } catch { }
+            if (side.Loop != null) { try { await side.Loop.ConfigureAwait(false); } catch { } }
+            side.Certificate.Dispose();
+            log("Orbit: no longer answering other computers");
+        }
+
+        /// <summary>
+        /// Opens pairing and returns the code to show the user, who types it on the other computer. Valid once, for
+        /// a few minutes and a few tries. An earlier code no longer works.
+        /// </summary>
+        public (string Code, DateTime UntilUtc) OpenPairing() {
+            var side = lan ?? throw new InvalidOperationException("Orbit isn't answering other computers.");
+            string code = OrbitLanCrypto.NewCode();
+            var p = new Pairing { Key = OrbitLanCrypto.PairingKey(OrbitLanCrypto.CleanCode(code)!, side.Fingerprint), UntilUtc = DateTime.UtcNow + lanOptions.PairingTime };
+            lock (lanGate) { pairing = p; }
+            return (code, p.UntilUtc);
+        }
+
+        public void ClosePairing() { lock (lanGate) { pairing = null; } }
+
+        private async Task LanLoop(LanSide side) {
+            while (!side.Stop.IsCancellationRequested) {
+                TcpClient client;
+                try { client = await side.Listener.AcceptTcpClientAsync(side.Stop.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                catch (ObjectDisposedException) { return; }
+                catch (SocketException) { if (side.Stop.IsCancellationRequested) { return; } continue; }
+                IPAddress? from = null;
+                try { from = (client.Client.RemoteEndPoint as IPEndPoint)?.Address; } catch (SocketException) { }     // gone already
+                if (from == null || !OrbitNet.IsLocalNetwork(from) || !side.Enter(from)) { client.Dispose(); continue; }
+                _ = Task.Run(async () => {
+                    try { await ServeLan(client, from.ToString(), side).ConfigureAwait(false); } finally { side.Leave(from); }
+                });
+            }
+        }
+
+        private async Task ServeLan(TcpClient client, string from, LanSide side) {
+            using (client) {
+                try {
+                    using var tls = new SslStream(client.GetStream());
+                    using (var cts = CancellationTokenSource.CreateLinkedTokenSource(side.Stop.Token)) {
+                        cts.CancelAfter(LanReadTimeout);
+                        await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions {
+                            ServerCertificate = side.Certificate, EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        }, cts.Token).ConfigureAwait(false);
+                    }
+                    await ServeStream(tls, side.Stop.Token, LanReadTimeout, (req, ct) => DispatchLan(req, from, side, ct)).ConfigureAwait(false);
+                    await tls.ShutdownAsync().ConfigureAwait(false);
+                } catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException or AuthenticationException or ObjectDisposedException or InvalidOperationException) {
+                    // not an Orbit caller, or it went away
+                }
+            }
+        }
+
+        private async Task<(int status, string body)> DispatchLan(HttpLiteRequest req, string from, LanSide side, CancellationToken ct) {
+            if (req.Method == "POST" && req.Path == OrbitProtocol.PairPath) { return Pair(req.Body, from, side); }
+            OrbitLanClient? who;
+            try {
+                string hash = OrbitLanCrypto.TokenHash(req.Header(OrbitProtocol.TokenHeader) ?? "");
+                who = Lan.Clients.FirstOrDefault(c => OrbitLanCrypto.Same(c.TokenHash, hash));
+            } catch (IOException ex) {
+                LogRefusal(from, "the pairings could not be read: " + ex.Message);
+                return (200, Error(OrbitErrorCodes.Internal, $"{self.Name} could not read its Orbit pairings. Try again."));
+            }
+            if (who == null) {
+                LogRefusal(from, $"refused {OrbitText.OneLine(req.Method + " " + req.Path)} from {from} (not a paired computer)");
+                return (401, Error(OrbitErrorCodes.Unauthorized, "This computer is not paired."));
+            }
+            if (req.Method == "POST" && req.Path == OrbitProtocol.UnpairPath) {
+                Lan.RemoveClient(who.Id);
+                log($"Orbit: {who.Machine} ended its pairing with this computer");
+                Unpaired?.Invoke(who.Id);
+                return (200, Ser(new OrbitReply { Ok = true }));
+            }
+            return await Answer(req, who, ct).ConfigureAwait(false);
+        }
+
+        // Anyone on the network can cause these lines, so at most one a minute for each address.
+        private readonly Dictionary<string, (DateTime At, int More)> refusals = new();
+        private void LogRefusal(string from, string text) {
+            var now = DateTime.UtcNow;
+            int more;
+            lock (refusals) {
+                bool known = refusals.TryGetValue(from, out var last);
+                if (known && now - last.At < TimeSpan.FromMinutes(1)) { refusals[from] = (last.At, last.More + 1); return; }
+                if (!known && refusals.Count >= 100) {
+                    foreach (var old in refusals.Where(r => now - r.Value.At >= TimeSpan.FromMinutes(1)).Select(r => r.Key).ToList()) { refusals.Remove(old); }
+                    if (refusals.Count >= 100) { return; }
+                }
+                more = last.More;
+                refusals[from] = (now, 0);
+            }
+            log($"Orbit: {text}" + (more > 0 ? $"; {more} more from there since the last such line" : ""));
+        }
+
+        private (int status, string body) Pair(string body, string from, LanSide side) {
+            OrbitPairRequest? r = null;
+            try { r = JsonSerializer.Deserialize<OrbitPairRequest>(body, OrbitProtocol.Json); } catch (JsonException) { }
+            if (r?.Nonce == null || r.Machine == null || r.Previous == null || r.Nonce.Length < 16) { return (200, Error(OrbitErrorCodes.BadArgs, "The pairing request could not be read.")); }
+            string machine = OrbitText.OneLine(r.Machine, 64);
+            if (machine.Length == 0) { machine = from; }
+            Pairing p;
+            bool right, closed = false;     // this request's own outcome: another one may use the code right after
+            lock (lanGate) {
+                if (pairing == null || DateTime.UtcNow > pairing.UntilUtc) {
+                    pairing = null;
+                    return (200, Error(OrbitErrorCodes.Refused, $"{self.Name} on {self.Machine} isn't showing a pairing code now, or it has run out. Ask it for a new code."));
+                }
+                p = pairing;
+                right = OrbitLanCrypto.Same(r.Proof, OrbitLanCrypto.Proof(p.Key, "caller", side.Fingerprint, r.Nonce, r.Machine, r.Previous));
+                if (right) { pairing = null; }     // used
+                else if (--p.TriesLeft <= 0) { pairing = null; closed = true; }
+            }
+            if (!right) {
+                log($"Orbit: {machine} ({from}) tried to pair with a wrong code" + (closed ? "; the code is closed after too many tries" : ""));
+                if (closed) { PairingEnded?.Invoke(false, machine); }
+                return (200, Error(OrbitErrorCodes.Refused, closed ? "Wrong pairing code, too many times. Ask for a new code." : "Wrong pairing code."));
+            }
+            string token = OrbitLanCrypto.NewToken();
+            try {
+                Lan.Update(d => {
+                    // Paired again: the new token takes the place of the old one, which no longer works.
+                    var old = d.Clients.FirstOrDefault(c => OrbitLanCrypto.Same(c.TokenHash, r.Previous));
+                    if (old != null) { d.Clients.Remove(old); }
+                    d.Clients.Add(new OrbitLanClient { Id = old?.Id ?? Guid.NewGuid().ToString("N"), Machine = machine, TokenHash = OrbitLanCrypto.TokenHash(token), PairedUtc = DateTime.UtcNow });
+                });
+            } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+                log("Orbit: the pairing could not be saved: " + ex.Message);
+                PairingEnded?.Invoke(false, machine);
+                return (200, Error(OrbitErrorCodes.Internal, "The pairing could not be saved: " + ex.Message));
+            }
+            log($"Orbit: paired with {machine} ({from})");
+            PairingEnded?.Invoke(true, machine);
+            return (200, Ser(new OrbitPairReply { Machine = self.Machine, Token = token, Proof = OrbitLanCrypto.Proof(p.Key, "answerer", side.Fingerprint, r.Nonce, token, self.Machine) }));
+        }
+
         public async ValueTask DisposeAsync() {
+            await StopLanAsync().ConfigureAwait(false);
             if (listener == null) { return; }
             stop.Cancel();
             try { listener.Stop(); } catch { }
@@ -152,36 +394,42 @@ namespace ArtTrail.Orbit {
 
         private async Task Serve(TcpClient client) {
             using (client) {
-                try {
-                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-                    cts.CancelAfter(ReadTimeout);
-                    var stream = client.GetStream();
-                    var req = await HttpLite.ReadRequestAsync(stream, MaxHeaderBytes, MaxBodyBytes, cts.Token).ConfigureAwait(false);
-                    if (req == null) { return; }
-                    // While the request is handled, watch the connection: if the caller gives up (its reply timeout)
-                    // or goes away, the handler's token is cancelled so it can drop the job instead of doing it
-                    // for nobody. HTTP/1.1 callers send nothing more until the reply, so a read that ends means gone.
-                    using var callCts = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-                    using var watchCts = new CancellationTokenSource();
-                    var watch = WatchForHangUpAsync(stream, callCts, watchCts.Token);
-                    (int status, string body) reply;
-                    try {
-                        reply = await Dispatch(req, callCts.Token).ConfigureAwait(false);
-                    } finally {
-                        watchCts.Cancel();
-                        try { await watch.ConfigureAwait(false); } catch { }
-                    }
-                    if (callCts.IsCancellationRequested) { return; }
-                    await HttpLite.WriteResponseAsync(stream, reply.status, reply.body, CancellationToken.None).ConfigureAwait(false);
-                } catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException) {
+                try { await ServeStream(client.GetStream(), stop.Token, ReadTimeout, Dispatch).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException or InvalidOperationException) {
                     // client went away or was too slow: nothing to answer
-                } catch (HttpLiteException ex) {
-                    try { await HttpLite.WriteResponseAsync(client.GetStream(), ex.Status, Error(OrbitErrorCodes.BadArgs, ex.Message), CancellationToken.None); } catch { }
                 }
             }
         }
 
-        private static async Task WatchForHangUpAsync(NetworkStream stream, CancellationTokenSource callCts, CancellationToken stopWatching) {
+        private static async Task ServeStream(Stream stream, CancellationToken stopping, TimeSpan readTimeout, Func<HttpLiteRequest, CancellationToken, Task<(int status, string body)>> dispatch) {
+            try {
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+                cts.CancelAfter(readTimeout);
+                var req = await HttpLite.ReadRequestAsync(stream, MaxHeaderBytes, MaxBodyBytes, cts.Token).ConfigureAwait(false);
+                if (req == null) { return; }
+                // While the request is handled, watch the connection: if the caller gives up (its reply timeout)
+                // or goes away, the handler's token is cancelled so it can drop the job instead of doing it
+                // for nobody. HTTP/1.1 callers send nothing more until the reply, so a read that ends means gone.
+                using var callCts = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+                using var watchCts = new CancellationTokenSource();
+                var watch = WatchForHangUpAsync(stream, callCts, watchCts.Token);
+                try {
+                    var reply = await dispatch(req, callCts.Token).ConfigureAwait(false);
+                    if (callCts.IsCancellationRequested) { return; }
+                    // The watch ends after the reply is out: a TLS stream whose read was cancelled can't be used further.
+                    using var slow = new CancellationTokenSource(ReadTimeout);
+                    await HttpLite.WriteResponseAsync(stream, reply.status, reply.body, slow.Token).ConfigureAwait(false);
+                } finally {
+                    watchCts.Cancel();
+                    try { await watch.ConfigureAwait(false); } catch { }
+                }
+            } catch (HttpLiteException ex) {
+                using var slow = new CancellationTokenSource(ReadTimeout);
+                await HttpLite.WriteResponseAsync(stream, ex.Status, Error(OrbitErrorCodes.BadArgs, ex.Message), slow.Token).ConfigureAwait(false);
+            }
+        }
+
+        private static async Task WatchForHangUpAsync(Stream stream, CancellationTokenSource callCts, CancellationToken stopWatching) {
             var one = new byte[1];
             try {
                 int n = await stream.ReadAsync(one.AsMemory(0, 1), stopWatching).ConfigureAwait(false);
@@ -198,7 +446,11 @@ namespace ArtTrail.Orbit {
                 log($"Orbit: refused {req.Method} {req.Path} (token not accepted)");
                 return (401, Error(OrbitErrorCodes.Unauthorized, "The Orbit token was not accepted."));
             }
+            return await Answer(req, null, ct).ConfigureAwait(false);
+        }
 
+        /// <param name="paired">The computer the call comes from; null = this one.</param>
+        private async Task<(int status, string body)> Answer(HttpLiteRequest req, OrbitLanClient? paired, CancellationToken ct) {
             if (req.Method == "GET" && req.Path == OrbitProtocol.HelloPath) {
                 return (200, Ser(new OrbitHello { AppId = self.AppId, Name = self.Name, Version = self.Version, Machine = self.Machine }));
             }
@@ -209,12 +461,12 @@ namespace ArtTrail.Orbit {
                 return (200, Ser(list));
             }
             if (req.Method == "POST" && req.Path == OrbitProtocol.CallPath) {
-                return (200, await Call(req.Body, ct).ConfigureAwait(false));
+                return (200, await Call(req.Body, paired, ct).ConfigureAwait(false));
             }
             return (404, Error(OrbitErrorCodes.NotSupported, $"Unknown Orbit request {req.Method} {req.Path}."));
         }
 
-        private async Task<string> Call(string body, CancellationToken ct) {
+        private async Task<string> Call(string body, OrbitLanClient? paired, CancellationToken ct) {
             OrbitRequest? r;
             try { r = JsonSerializer.Deserialize<OrbitRequest>(body, OrbitProtocol.Json); } catch (JsonException ex) {
                 log("Orbit: unreadable request: " + ex.Message);
@@ -223,27 +475,28 @@ namespace ArtTrail.Orbit {
             if (r == null || string.IsNullOrWhiteSpace(r.Capability)) {
                 return Error(OrbitErrorCodes.BadArgs, "The request names no capability.");
             }
-            var call = new OrbitCall { Capability = r.Capability, Version = r.Version, Caller = r.Caller, Args = r.Args ?? new JsonObject() };
+            var call = new OrbitCall { Capability = r.Capability, Version = r.Version, Caller = paired != null && r.Caller != null ? r.Caller with { Machine = paired.Machine } : r.Caller, Args = r.Args ?? new JsonObject(), PairedId = paired?.Id };
+            string asked = $"{OrbitText.OneLine(r.Capability)} v{r.Version}";
             if (!handlers.TryGetValue(Key(r.Capability, r.Version), out var h)) {
-                log($"Orbit: {call.CallerText} asked for {r.Capability} v{r.Version} - not offered");
+                log($"Orbit: {call.CallerText} asked for {asked} - not offered");
                 return Error(OrbitErrorCodes.NotSupported, $"{self.Name} {self.Version} does not offer {r.Capability} (version {r.Version}).");
             }
             var sw = Stopwatch.StartNew();
             try {
                 object? result = await h.Run(call, ct).ConfigureAwait(false);
-                log($"Orbit: {call.CallerText}: {r.Capability} v{r.Version} OK ({sw.ElapsedMilliseconds} ms)");
+                log($"Orbit: {call.CallerText}: {asked} OK ({sw.ElapsedMilliseconds} ms)");
                 return JsonSerializer.Serialize(new OrbitReply {
                     Ok = true,
                     Result = result == null ? null : JsonSerializer.SerializeToNode(result, result.GetType(), OrbitProtocol.Json),
                 }, OrbitProtocol.Json);
             } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
-                log($"Orbit: {call.CallerText}: {r.Capability} v{r.Version} dropped - the caller stopped waiting or {self.Name} is closing ({sw.ElapsedMilliseconds} ms)");
+                log($"Orbit: {call.CallerText}: {asked} dropped - the caller stopped waiting or {self.Name} is closing ({sw.ElapsedMilliseconds} ms)");
                 return Error(OrbitErrorCodes.Internal, "Cancelled.");
             } catch (OrbitRefusal ex) {
-                log($"Orbit: {call.CallerText}: {r.Capability} v{r.Version} refused ({ex.Code}): {ex.Message}");
+                log($"Orbit: {call.CallerText}: {asked} refused ({ex.Code}): {ex.Message}");
                 return Error(ex.Code, ex.Message);
             } catch (Exception ex) {
-                log($"Orbit: {call.CallerText}: {r.Capability} v{r.Version} FAILED: {ex}");
+                log($"Orbit: {call.CallerText}: {asked} FAILED: {ex}");
                 return Error(OrbitErrorCodes.Internal, $"{self.Name} hit an error: {ex.Message}");
             }
         }

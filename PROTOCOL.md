@@ -2,7 +2,7 @@
 
 Orbit is the link that lets ArtTrail apps ask each other for things. This file describes what goes over the wire, so an app written in any language can join. The C# library `ArtTrail.Orbit` implements it.
 
-Status: **same PC** works. **LAN** (pairing, TLS, discovery) is the next step and will add to this document without changing what is here.
+Two ways in: **same PC** (loopback, next two sections) and **LAN** (paired computers, over TLS, at the end). The requests are the same.
 
 ## The Orbit file
 
@@ -73,6 +73,46 @@ Both sides log every request (the answering app in its session/activity log).
 
 If the caller closes the connection before the reply (it stopped waiting), the answering app cancels the handler's token. A handler checks that token before it commits to the job (for example before opening a session), so a timed-out call does not leave work running that no caller knows about. A call may still have taken effect if the caller gave up at the very last moment, which is why `startWatch` (below) is safe to repeat.
 
+## LAN: other computers
+
+Off unless the user allows it, separately from same-PC connections. An app then also listens on a TCP port of its own (first free from 47611, kept in `orbit-lan.json` so it stays the same) and answers the requests above over **TLS 1.2 or 1.3**. Callers whose address is not private or link-local are dropped, and so are more than 8 connections at once from one address. A caller has 5 seconds for the TLS handshake and 5 for its request.
+
+### orbit-lan.json
+
+Beside `orbit.json`, with the same lock, writing and permission rules. One pairing covers all apps of the two computers.
+
+- `certificate`: this computer's self-signed certificate with its key (PKCS#12, base64). Its **fingerprint** is the SHA-256 of the DER certificate, upper-case hex. Names and dates in the certificate are not checked; the fingerprint is.
+- `clients`: computers that may call this one: `id`, `machine`, `tokenHash` (SHA-256 of the token, upper-case hex), `pairedUtc`.
+- `computers`: computers this one may call: `machine`, `fingerprint`, `address`, `token`, `ports` (by app id), `pairedUtc`.
+- `ports`: LAN port of each app on this computer.
+
+A file that is there but can't be read must not be treated as "not paired". A damaged one is set aside only when the user starts answering other computers or pairs, and the log says so.
+
+### Finding apps
+
+UDP port 47610, IPv4. A caller sends `{"orbit":1,"appId":"FITSCalibrator"}` (`appId` left out = every app) to the group 239.255.47.61, to 255.255.255.255, and to a typed address if there is one. Each app answers the sender with `{"appId","name","version","machine","port","fingerprint"}`. Answers are hints: nothing in them is trusted until pairing, or the stored fingerprint, has proved it. Any device can answer with someone else's fingerprint, so a caller tries every different answer, not just the first. If a paired computer doesn't answer at its last address, it is looked for by fingerprint.
+
+### Pairing
+
+The answering app shows a code: 10 characters of Crockford's base 32 (50 random bits), valid once, for 5 minutes and 5 wrong tries. Typed codes ignore case, spaces and dashes; O reads as 0, I and L as 1.
+
+Both sides derive `K = PBKDF2-HMAC-SHA256(code, "orbit-pair-v1|" + F, 200000 rounds, 32 bytes)`, where `F` is the answering computer's fingerprint **as that side sees it on this connection**. `proof(a, b, ...)` is HMAC-SHA256 with key `K`, in upper-case hex, over the parts one after the other: for each, the number of its UTF-8 bytes (4 bytes, high byte first), then those bytes.
+
+Test vector: code `RA2C7-54BQ8`, `F` = `00` 32 times; `proof("caller", F, "abc+/=", "Süd", "")` = `52208680AC67CE91E14CD5C6C43777B41AB92FE74B6E3959A6B915A73B3E7F67`
+
+1. `POST /orbit/v1/pair` `{"machine":m,"nonce":n,"previous":h,"proof":proof("caller",F,n,m,h)}` (no token header). `h` is the SHA-256 (upper-case hex) of the token the caller has for `F` from an earlier pairing, which the new token then replaces; `""` if none.
+2. Reply `{"machine":M,"token":t,"proof":proof("answerer",F,n,t,M)}`, or an error reply. The caller stores the token only if the proof is right.
+
+A computer in between has another certificate, so the two sides derive different keys and neither accepts the other.
+
+Afterwards the caller sends its token in `X-Orbit-Token` and refuses to talk to any certificate but `F`. A token that is not in `clients` gets `401`. The same-PC token is not accepted here, nor a LAN token on the same-PC port. The caller's `machine` in a call is replaced by the name it was paired under.
+
+`POST /orbit/v1/unpair` (with the token) removes the caller from `clients`.
+
+### Tests
+
+`ORBIT_LAN_LISTEN` sets the address listened on; tests use 127.0.0.1.
+
 ## Capabilities
 
 ### FITS Calibrator (`appId` `FITSCalibrator`), ArtTrail/FITS-Calibrator#35
@@ -87,4 +127,4 @@ Folders are paths as the answering app's PC sees them.
 
 `newFramesOnly` (must be `true` in v1; a server refuses `false` with `bad_args` rather than silently ignoring it): calibrate only frames that appear after the session starts. When the session opens, FITS Calibrator lists the FITS files already under the watch folder and ignores them for the whole session; `existingIgnored` (required in the reply) says how many. It is a list of files, not a time cut-off, so clock differences between PCs and files copied in with old dates don't matter. A target's folder usually holds earlier nights' dated folders, and these must never be recalibrated by a live session. A session must not scan existing frames the way a Batch row does. If `startWatch` is repeated and returns the open session, its list is kept as it was.
 
-`calibration.startWatch` is safe to repeat: if a session with the same `watchFolder` and `outputFolder` is already open, FITS Calibrator returns that session's `sessionId` (its `summary` says it was already open) instead of opening a second one.
+`calibration.startWatch` is safe to repeat: if a session with the same `watchFolder` and `outputFolder` is already open, FITS Calibrator returns that session's `sessionId` (its `summary` says it was already open) instead of opening a second one. If its calibration setup or master files have changed since, a new session takes over from the old one. A start whose folder overlaps another open session's is refused.
