@@ -33,12 +33,21 @@ namespace ArtTrail.Orbit.Contracts {
         public string OutputFolder { get; set; } = "";
         /// <summary>Watch subfolders (NINA puts frames in date and filter folders). Always true from LiveCalibration.</summary>
         public bool IncludeSubfolders { get; set; } = true;
+        /// <summary>
+        /// Calibrate only frames that appear after the session starts. FITS Calibrator lists the files already under
+        /// the watch folder when the session opens and ignores them (a list, not file dates, so clock differences
+        /// between PCs and copied-in files don't matter). Earlier nights' dated folders under a target's folder are
+        /// therefore never recalibrated. Only true is supported in v1: a server refuses false (bad_args).
+        /// </summary>
+        public bool NewFramesOnly { get; set; } = true;
     }
 
     public sealed class StartWatchResult {
         public string SessionId { get; set; } = "";
         /// <summary>One line on what will be done, e.g. "Calibrating with Current masters (scaled darks, flat library); RICE_1 output".</summary>
         public string Summary { get; set; } = "";
+        /// <summary>With NewFramesOnly: how many frames were already under the watch folder and are ignored.</summary>
+        public int? ExistingIgnored { get; set; }
     }
 
     public sealed class EndSessionArgs {

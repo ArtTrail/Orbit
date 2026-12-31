@@ -79,10 +79,12 @@ If the caller closes the connection before the reply (it stopped waiting), the a
 
 | Capability | Arguments | Result |
 |---|---|---|
-| `calibration.startWatch` v1 | `name`, `watchFolder`, `outputFolder`, `includeSubfolders` | `sessionId`, `summary` |
+| `calibration.startWatch` v1 | `name`, `watchFolder`, `outputFolder`, `includeSubfolders`, `newFramesOnly` | `sessionId`, `summary`, `existingIgnored` |
 | `calibration.endSession` v1 | `sessionId` | `wasOpen`, `message`; returns at once, the session finishes its queue |
 | `calibration.status` v1 | none | `sessions`: `sessionId`, `name`, `watchFolder`, `outputFolder`, `startedUtc`, `calibrated`, `solved`, `failed`, `queued`, `state` |
 
 Folders are paths as the answering app's PC sees them.
+
+`newFramesOnly` (must be `true` in v1; a server refuses `false` with `bad_args` rather than silently ignoring it): calibrate only frames that appear after the session starts. When the session opens, FITS Calibrator lists the FITS files already under the watch folder and ignores them for the whole session; `existingIgnored` (required in the reply) says how many. It is a list of files, not a time cut-off, so clock differences between PCs and files copied in with old dates don't matter. A target's folder usually holds earlier nights' dated folders, and these must never be recalibrated by a live session. A session must not scan existing frames the way a Batch row does. If `startWatch` is repeated and returns the open session, its list is kept as it was.
 
 `calibration.startWatch` is safe to repeat: if a session with the same `watchFolder` and `outputFolder` is already open, FITS Calibrator returns that session's `sessionId` (its `summary` says it was already open) instead of opening a second one.
