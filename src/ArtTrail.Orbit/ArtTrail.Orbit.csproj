@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Orbit: the link that lets ArtTrail apps talk to each other (same PC now; LAN next).
+       No NuGet dependencies, so any .NET 8 app or NINA plugin can ship ArtTrail.Orbit.dll alongside itself. -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>ArtTrail.Orbit</RootNamespace>
+    <AssemblyName>ArtTrail.Orbit</AssemblyName>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Version>0.1.0</Version>
+    <Company>ArtTrail</Company>
+    <Product>Orbit</Product>
+    <Copyright>Copyright (c) 2026 Arthur T. Trail</Copyright>
+  </PropertyGroup>
+
+</Project>
