@@ -20,7 +20,7 @@ The group of apps connected this way is called a *constellation*.
 | `OrbitLan.cs` | Other computers: certificate, pairings (`orbit-lan.json`), pairing proof, finding apps on the network. |
 | `OrbitFile.cs` | Reading and changing a shared JSON file safely. |
 | `HttpLite.cs` | The minimal HTTP/1.1 used on both connections. |
-| `Contracts/` | Request and reply types shared by both sides of each capability. |
+| `Contracts/` | Request and reply types shared by both sides of each capability (FITS Calibrator, VariLab). |
 
 ## Using it
 

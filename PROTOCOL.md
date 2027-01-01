@@ -132,3 +132,25 @@ Folders are paths as the answering app's PC sees them.
 `newFramesOnly` (must be `true` in v1; a server refuses `false` with `bad_args` rather than silently ignoring it): calibrate only frames that appear after the session starts. When the session opens, FITS Calibrator lists the FITS files already under the watch folder and ignores them for the whole session; `existingIgnored` (required in the reply) says how many. It is a list of files, not a time cut-off, so clock differences between PCs and files copied in with old dates don't matter. A target's folder usually holds earlier nights' dated folders, and these must never be recalibrated by a live session. A session must not scan existing frames the way a Batch row does. If `startWatch` is repeated and returns the open session, its list is kept as it was.
 
 `calibration.startWatch` is safe to repeat: if a session with the same `watchFolder` and `outputFolder` (after a blank one is filled in) is already open, FITS Calibrator returns that session's `sessionId` (its `summary` says it was already open) instead of opening a second one. If its calibration setup or master files have changed since, a new session takes over from the old one. A start whose folder overlaps another open session's is refused.
+
+### VariLab (`appId` `VariLab`), ArtTrail/VariLab#155
+
+For TransitLab's Field Scan "Send to VariLab" (ArtTrail/TransitLab#105). Types: `Contracts/VariLab.cs`.
+
+| Capability | Arguments | Result |
+|---|---|---|
+| `batch.loadStars` v1 | `source`, `target`, `framesFolder`, `otherFramesFolders`, `filter`, `observationDate`, `stars` | `loadId`, `state`, `accepted`, `rejected` (`name`, `reason`), `framesFolder`, `message` |
+| `batch.loadStatus` v1 | `loadId` | `loadId`, `state`, `message` |
+| `batch.cancelLoad` v1 | `loadId` | `loadId`, `state`, `message` |
+
+Each star: `name` (VSX name, else `Gaia DR3 <id>`; a blank name with a `gaiaId` becomes that), `ra`, `dec` (ICRS degrees, required), `epoch` (decimal year of the position; blank = 2000.0), `gaiaId`, `gaiaG`, `bpRp`, `tic`, `findings` (one line for the user), `x`, `y` (FITS pixel on the sender's reference frame, for information). Send catalog positions for epoch 2000, or positions for the frames' own date with that `epoch`; any other epoch is used as 2000.0.
+
+The stars load as VariLab's batch, all Auto, for its user to check and start: nothing is processed by the call. VariLab:
+
+- uses the first of `framesFolder`, then `otherFramesFolders`, that it can open and that holds FITS frames (folders are paths as VariLab's computer sees them; send a shared-folder path too when VariLab may be on another computer). None: `refused`, with a message naming the folders tried.
+- leaves out, and lists in `rejected`, a star with no name, no position, the same name twice (case ignored), or a position outside the frames' plate solution. If none is left: `refused`, with the reasons.
+- refuses (`refused`) while Comp Stars, Photometry, a Batch run or an Archive is running, and while it is already asking its user about an earlier load. More than 2000 stars: `bad_args`.
+- takes the filter from the frames' FILTER header; `filter` is used only when the frames have none.
+- puts the stars in place before it answers `Loaded`. `Failed`: loading did not finish part-way (rare); VariLab's user is told to check the batch list. Once the user has answered Load Batch, `batch.cancelLoad` is too late: the state stays `Waiting` until the stars are in place.
+- answers `state` `Loaded` when nothing was open. If its user has a batch list, comp stars or results, or a different frames folder chosen in this session, it asks them and answers `Waiting`. The caller asks `batch.loadStatus` until the state is final (`Loaded`, `Declined`, `Withdrawn`, `Expired`, `Failed`), every few seconds, and may withdraw with `batch.cancelLoad` while it is `Waiting`. A question with no answer after 10 minutes ends as `Expired`; so does one answered after a job started. `Unknown`: no such load (VariLab restarted).
+- when no catalog knows a star's name at run time (VSX, NASA Exoplanet Archive, SIMBAD), uses the position sent with it.
