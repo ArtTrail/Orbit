@@ -29,7 +29,8 @@ namespace ArtTrail.Orbit.Contracts {
         public string Name { get; set; } = "";
         /// <summary>Folder to watch, as FITS Calibrator's PC sees it. Subfolders are watched too.</summary>
         public string WatchFolder { get; set; } = "";
-        /// <summary>Where calibrated frames go, as FITS Calibrator's PC sees it.</summary>
+        /// <summary>Where calibrated frames go, as FITS Calibrator's PC sees it. Blank = FITS Calibrator's own live
+        /// output folder setting, in a subfolder named after <see cref="Name"/>; the reply says which folder.</summary>
         public string OutputFolder { get; set; } = "";
         /// <summary>Watch subfolders (NINA puts frames in date and filter folders). Always true from LiveCalibration.</summary>
         public bool IncludeSubfolders { get; set; } = true;
@@ -48,6 +49,8 @@ namespace ArtTrail.Orbit.Contracts {
         public string Summary { get; set; } = "";
         /// <summary>With NewFramesOnly: how many frames were already under the watch folder and are ignored.</summary>
         public int? ExistingIgnored { get; set; }
+        /// <summary>The output folder used, as FITS Calibrator's PC sees it (filled in when the request left it blank).</summary>
+        public string? OutputFolder { get; set; }
     }
 
     public sealed class EndSessionArgs {
