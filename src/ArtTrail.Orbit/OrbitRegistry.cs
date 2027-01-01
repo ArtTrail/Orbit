@@ -108,6 +108,8 @@ namespace ArtTrail.Orbit {
         public int Version { get; set; } = 1;
         public string? Token { get; set; }
         public Dictionary<string, OrbitAppEntry> Apps { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Fields written by a newer Orbit library, kept as they are when this one rewrites the file.</summary>
+        [System.Text.Json.Serialization.JsonExtensionData] public Dictionary<string, JsonElement>? Other { get; set; }
     }
 
     public sealed class OrbitAppEntry {
@@ -121,5 +123,11 @@ namespace ArtTrail.Orbit {
         /// <summary>The app's executable, kept after it closes so a caller on the same PC can start it.</summary>
         public string? Exe { get; set; }
         public DateTime UpdatedUtc { get; set; }
+        /// <summary>Network (LAN) port while the app answers other computers; 0 otherwise. Lets each app's responder
+        /// answer network queries for the other apps on this computer too (Windows hands a query sent to one address
+        /// to only one of the sockets sharing the discovery port).</summary>
+        public int LanPort { get; set; }
+        /// <summary>Fields written by a newer Orbit library, kept as they are when this one rewrites the file.</summary>
+        [System.Text.Json.Serialization.JsonExtensionData] public Dictionary<string, JsonElement>? Other { get; set; }
     }
 }

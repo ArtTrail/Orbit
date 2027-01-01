@@ -83,6 +83,8 @@ namespace ArtTrail.Orbit {
         public const string Unauthorized = "unauthorized";
         /// <summary>Something went wrong inside the answering app.</summary>
         public const string Internal = "internal";
+        /// <summary>Pairing asked of an app that isn't showing a pairing code (or whose code has run out).</summary>
+        public const string NotPairing = "not_pairing";
     }
 
     /// <summary>What kind of problem an <see cref="OrbitException"/> reports (caller side).</summary>

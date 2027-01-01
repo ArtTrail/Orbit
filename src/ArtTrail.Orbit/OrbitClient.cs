@@ -72,7 +72,10 @@ namespace ArtTrail.Orbit {
 
         /// <summary>Apps on the local network that answer other computers.</summary>
         /// <param name="appId">Only this app; null = all.</param>
-        public Task<List<OrbitFound>> FindAsync(string? appId, CancellationToken ct) => OrbitFinder.FindAsync(appId, null, FindTime, lanOptions, null, ct);
+        public async Task<List<OrbitFound>> FindAsync(string? appId, CancellationToken ct)
+            // Sorted only for showing to the user; the names are what the senders say.
+            => (await OrbitFinder.FindAsync(appId, null, FindTime, lanOptions, null, ct).ConfigureAwait(false))
+               .OrderBy(f => f.Machine, StringComparer.OrdinalIgnoreCase).ThenBy(f => f.Name).ToList();
 
         /// <summary>
         /// Pair with the computer at <paramref name="address"/> (host name or IP address, with :port if the network
@@ -83,13 +86,40 @@ namespace ArtTrail.Orbit {
             if (clean == null) { throw new OrbitException(OrbitFailure.Refused, $"The pairing code is 10 letters and digits, as {displayName} shows it."); }
             var (host, port) = SplitAddress(address);
             if (host.Length == 0) { throw new OrbitException(OrbitFailure.Refused, "Enter the other computer's name or IP address."); }
-            if (port == 0) {
+            bool guessed = false;
+            var places = new List<(string Host, int Port)>();
+            if (port != 0) { places.Add((host, port)); }
+            else {
                 var found = await OrbitFinder.FindAsync(appId, host, FindTime, lanOptions, null, ct).ConfigureAwait(false);
                 var there = await AddressesAsync(host, ct).ConfigureAwait(false);
                 // A name this network can't look up may still be one that answered.
-                if (there.Count == 0 && found.FirstOrDefault(f => f.Machine.Equals(host, StringComparison.OrdinalIgnoreCase)) is { } named) { host = named.Address; port = named.Port; }
-                else { port = found.FirstOrDefault(f => there.Contains(f.Address))?.Port ?? lanOptions.FirstPort; }
+                var hits = there.Count == 0 ? found.Where(f => f.Machine.Equals(host, StringComparison.OrdinalIgnoreCase)) : found.Where(f => there.Contains(f.Address));
+                places.AddRange(hits.Select(f => (f.Address, f.Port)).Distinct().Take(8));
+                if (places.Count == 0) { places.Add((host, lanOptions.FirstPort)); guessed = true; }
             }
+            // Anyone can answer a query, so each place that answered is tried until one takes the pairing request;
+            // a place that doesn't answer, or isn't showing a code, is passed over. A wrong code ends it.
+            OrbitException? last = null;
+            foreach (var (h, p) in places) {
+                try {
+                    return await PairAtAsync(h, p, appId, displayName, clean, ct).ConfigureAwait(false);
+                } catch (OrbitException ex) when (places.Count > 1 && (ex.Failure == OrbitFailure.NotAnswering || ex.ErrorCode == OrbitErrorCodes.NotPairing)) {
+                    last = ex;
+                } catch (OrbitException ex) { last = ex; break; }
+            }
+            host = places[^1].Host; port = places[^1].Port;
+            try {
+                throw last!;
+            } catch (OrbitException ex) when (guessed && !ct.IsCancellationRequested) {
+                // What went wrong first, as it was said (a wrong code stays a wrong code), then that the port was only a
+                // guess: another app, or one with an older Orbit, may have it.
+                throw new OrbitException(ex.Failure,
+                    $"{ex.Message} ({host} didn't answer the network query for {displayName}, so port {port} was guessed. "
+                    + $"If that isn't {displayName}'s Orbit port there, type the address as {host}:port.)", ex.ErrorCode, ex);
+            }
+        }
+
+        private async Task<OrbitComputer> PairAtAsync(string host, int port, string appId, string displayName, string clean, CancellationToken ct) {
             string seen = "";
             using var web = NewLanHttp(fp => { seen = fp; return true; });     // not trusted yet: the proofs below decide
             var peer = new OrbitPeer(this, $"{displayName} on {host}", LanUri(host, port), "") { Http = web };
@@ -142,23 +172,37 @@ namespace ArtTrail.Orbit {
             var web = NewLanHttp(fp => { bool ok = fp == computer.Fingerprint; other |= !ok; return ok; });
             lock (lanHttp) { lanHttp.Add(web); }
 
-            async Task<OrbitPeer?> Try(string host, int port) {
+            async Task<OrbitPeer?> Try(string host, int port, CancellationToken tct) {
                 var peer = new OrbitPeer(this, name, LanUri(host, port), computer.Token) { Http = web };
-                try { await peer.LoadAsync(ct).ConfigureAwait(false); }
+                try { await peer.LoadAsync(tct).ConfigureAwait(false); }
                 catch (OrbitException ex) when (ex.Failure == OrbitFailure.NotAnswering) { return null; }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }     // another try won
                 // Another app of that computer may have the port now.
                 return peer.Hello.AppId.Equals(appId, StringComparison.OrdinalIgnoreCase) ? peer : null;
             }
 
-            if (computer.Address.Length > 0 && computer.Ports.TryGetValue(appId, out int last) && await Try(computer.Address, last).ConfigureAwait(false) is { } p) { return p; }
+            if (computer.Address.Length > 0 && computer.Ports.TryGetValue(appId, out int last) && await Try(computer.Address, last, ct).ConfigureAwait(false) is { } p) { return p; }
             bool otherThere = other;
             var found = await OrbitFinder.FindAsync(appId, computer.Address.Length > 0 ? computer.Address : null, FindTime, lanOptions, computer.Fingerprint, ct).ConfigureAwait(false);
-            // Any device can claim to be that computer; only the real one has its certificate. All at once, so false
-            // ones that don't answer cost no extra time.
-            var tries = found.Take(32).Select(f => (Found: f, Peer: Try(f.Address, f.Port))).ToList();
-            await Task.WhenAll(tries.Select(t => t.Peer)).ConfigureAwait(false);
-            foreach (var (f, peer) in tries) {
-                if (await peer.ConfigureAwait(false) is not { } q) { continue; }
+            // Any device can claim to be that computer; only the real one has its certificate. Every answer is tried
+            // (the finder already limits how many one address can send), the computer's own last address first, all
+            // at once, so false ones that don't answer cost no extra time.
+            var known = computer.Address.Length > 0 ? await AddressesAsync(computer.Address, ct).ConfigureAwait(false) : new HashSet<string>();
+            // At most 32 at a time, in that order; the first that works ends the others.
+            var order = found.OrderBy(f => known.Contains(f.Address) ? 0 : 1).ToList();
+            using var won = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var gate = new SemaphoreSlim(32);
+            async Task<(OrbitFound F, OrbitPeer? Q)> One(OrbitFound f) {
+                try { await gate.WaitAsync(won.Token).ConfigureAwait(false); } catch (OperationCanceledException) { return (f, null); }
+                try { return (f, await Try(f.Address, f.Port, won.Token).ConfigureAwait(false)); } finally { gate.Release(); }
+            }
+            var running = order.Select(One).ToList();
+            while (running.Count > 0) {
+                var doneTry = await Task.WhenAny(running).ConfigureAwait(false);
+                running.Remove(doneTry);
+                var (f, q) = await doneTry.ConfigureAwait(false);
+                if (q == null) { continue; }
+                won.Cancel();
                 try {
                     Lan.Update(d => {
                         if (d.Computers.FirstOrDefault(x => x.Fingerprint == computer.Fingerprint) is { } x) { x.Address = f.Address; x.Ports[appId] = f.Port; }
@@ -166,6 +210,7 @@ namespace ArtTrail.Orbit {
                 } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }     // found again next time
                 return q;
             }
+            ct.ThrowIfCancellationRequested();
             throw new OrbitException(OrbitFailure.NotAnswering, otherThere
                 ? $"The computer at {computer.Address} is not the {computer.Machine} this one was paired with (its Orbit key is different). If it was reinstalled, pair again."
                 : $"{name} isn't answering on Orbit. Check that the computer is on, that {displayName} is open there with Orbit connections from other computers allowed, and that its firewall lets it through.");

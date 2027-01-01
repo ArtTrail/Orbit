@@ -112,6 +112,7 @@ namespace ArtTrail.Orbit {
                 var data = registry.Update(d => d.Apps[self.AppId] = new OrbitAppEntry {
                     Name = self.Name, Version = self.Version, Port = port, Pid = Environment.ProcessId,
                     ProcessStartUtc = OrbitRegistry.CurrentProcessStartUtc(), Exe = exePath, UpdatedUtc = DateTime.UtcNow,
+                    LanPort = lan?.Port ?? 0,
                 });
                 token = Encoding.UTF8.GetBytes(data.Token!);
             } catch {
@@ -165,7 +166,9 @@ namespace ArtTrail.Orbit {
 
         private readonly OrbitLanOptions lanOptions;
         private readonly object lanGate = new();
-        private LanSide? lan;
+        private volatile LanSide? lan;
+        private int reassertQueued;
+        private DateTime reassertUtc = DateTime.MinValue;
         private Pairing? pairing;
 
         /// <summary>The pairings of this computer.</summary>
@@ -201,13 +204,12 @@ namespace ArtTrail.Orbit {
             var side = new LanSide { Listener = l, Certificate = cert, Fingerprint = OrbitLanCrypto.Fingerprint(cert), Port = ((IPEndPoint)l.LocalEndpoint).Port };
             try { if (side.Port != last) { Lan.Update(d => d.Ports[self.AppId] = side.Port); } } catch { l.Stop(); cert.Dispose(); throw; }
             try {
-                side.Responder = new OrbitResponder(lanOptions, () => new OrbitFound {
-                    AppId = self.AppId, Name = self.Name, Version = self.Version, Machine = self.Machine, Port = side.Port, Fingerprint = side.Fingerprint,
-                });
+                side.Responder = new OrbitResponder(lanOptions, (asked, toThisComputer) => Answers(side, asked, toThisComputer));
             } catch (SocketException ex) {
                 log($"Orbit: other computers can't find this one by themselves ({ex.SocketErrorCode}); they can still connect to its address with port {side.Port}.");
             }
             lan = side;
+            SetLanPort(side.Port, side);
             side.Loop = Task.Run(() => LanLoop(side));
             log($"Orbit: answering paired computers on port {side.Port}");
         }
@@ -219,6 +221,15 @@ namespace ArtTrail.Orbit {
             ClosePairing();
             side.Stop.Cancel();
             side.Responder?.Dispose();
+            if (!SetLanPort(0)) {
+                // Otherwise the other apps here would go on giving out a port nobody listens on.
+                _ = Task.Run(async () => {
+                    for (int i = 0; i < 6 && lan == null; i++) {
+                        await Task.Delay(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                        if (SetLanPort(0, onlyWhileStopped: true)) { return; }
+                    }
+                });
+            }
             try { side.Listener.Stop(); } catch { }
             if (side.Loop != null) { try { await side.Loop.ConfigureAwait(false); } catch { } }
             side.Certificate.Dispose();
@@ -325,7 +336,7 @@ namespace ArtTrail.Orbit {
             lock (lanGate) {
                 if (pairing == null || DateTime.UtcNow > pairing.UntilUtc) {
                     pairing = null;
-                    return (200, Error(OrbitErrorCodes.Refused, $"{self.Name} on {self.Machine} isn't showing a pairing code now, or it has run out. Ask it for a new code."));
+                    return (200, Error(OrbitErrorCodes.NotPairing, $"{self.Name} on {self.Machine} isn't showing a pairing code now, or it has run out. Ask it for a new code."));
                 }
                 p = pairing;
                 right = OrbitLanCrypto.Same(r.Proof, OrbitLanCrypto.Proof(p.Key, "caller", side.Fingerprint, r.Nonce, r.Machine, r.Previous));
@@ -355,6 +366,77 @@ namespace ArtTrail.Orbit {
             return (200, Ser(new OrbitPairReply { Machine = self.Machine, Token = token, Proof = OrbitLanCrypto.Proof(p.Key, "answerer", side.Fingerprint, r.Nonce, token, self.Machine) }));
         }
 
+        /// <summary>Record this app's network port in orbit.json (0 = not answering other computers). With
+        /// <paramref name="onlyWhile"/>, only while that is still the running network side, checked under the file's
+        /// lock, so a late write can't undo a stop. Adds this app's entry if it has none (network side on, same-PC side off).</summary>
+        /// <returns>False if the file could not be written.</returns>
+        private bool SetLanPort(int port, LanSide? onlyWhile = null, bool onlyWhileStopped = false) {
+            try {
+                registry.Update(d => {
+                    if (onlyWhile != null && lan != onlyWhile) { return; }
+                    if (onlyWhileStopped && lan != null) { return; }
+                    if (d.Apps.TryGetValue(self.AppId, out var e) && e.Pid == Environment.ProcessId) { e.LanPort = port; return; }
+                    if (port == 0) { return; }
+                    if (e != null && e.Pid != 0 && OrbitRegistry.IsAlive(e.Pid, e.ProcessStartUtc)) { return; }     // another copy of this app has it
+                    d.Apps[self.AppId] = new OrbitAppEntry {
+                        Name = self.Name, Version = self.Version, Port = 0, Pid = Environment.ProcessId,
+                        ProcessStartUtc = OrbitRegistry.CurrentProcessStartUtc(), Exe = exePath ?? e?.Exe, UpdatedUtc = DateTime.UtcNow, LanPort = port,
+                    };
+                });
+            } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+                log("Orbit: could not note the network port in the Orbit file (other apps here won't answer for this one): " + ex.Message);
+                return false;
+            }
+            return true;
+        }
+
+        private Dictionary<string, OrbitAppEntry>? snapshot;
+        private DateTime snapshotUtc;
+
+        /// <summary>orbit.json's apps, read at most once a second (every query on the network would read it otherwise).</summary>
+        private Dictionary<string, OrbitAppEntry> Snapshot() {
+            if (snapshot == null || DateTime.UtcNow - snapshotUtc > TimeSpan.FromSeconds(1)) {
+                snapshot = registry.Read().Apps;
+                snapshotUtc = DateTime.UtcNow;
+            }
+            return snapshot;
+        }
+
+        /// <summary>
+        /// This app, plus every other app on this computer that is running and answering other computers, for a query
+        /// about <paramref name="asked"/> (null = all). All apps of a computer share its certificate.
+        /// </summary>
+        private IReadOnlyList<OrbitFound> Answers(LanSide side, string? asked, bool toThisComputer) {
+            var list = new List<OrbitFound>();
+            bool Wanted(string id) => asked == null || asked.Equals(id, StringComparison.OrdinalIgnoreCase);
+            if (Wanted(self.AppId)) {
+                list.Add(new OrbitFound { AppId = self.AppId, Name = self.Name, Version = self.Version, Machine = self.Machine, Port = side.Port, Fingerprint = side.Fingerprint });
+            }
+            try {
+                var apps = Snapshot();
+                // An app built with an older Orbit library may have rewritten orbit.json without this app's port: put it
+                // back, once (not once per query), and only while the network side is still on.
+                // Not when another running copy of this app holds the entry, and at most once a minute.
+                apps.TryGetValue(self.AppId, out var own);
+                bool mine = own != null && own.Pid == Environment.ProcessId;
+                bool otherCopy = own != null && !mine && own.Pid != 0 && OrbitRegistry.IsAlive(own.Pid, own.ProcessStartUtc);
+                if ((!mine || own!.LanPort != side.Port) && !otherCopy && lan == side && DateTime.UtcNow - reassertUtc > TimeSpan.FromMinutes(1)
+                    && Interlocked.CompareExchange(ref reassertQueued, 1, 0) == 0) {
+                    reassertUtc = DateTime.UtcNow;
+                    _ = Task.Run(() => { try { SetLanPort(side.Port, side); } finally { snapshot = null; Volatile.Write(ref reassertQueued, 0); } });
+                }
+                if (!toThisComputer) { return list; }
+                foreach (var (id, e) in apps) {
+                    if (id.Equals(self.AppId, StringComparison.OrdinalIgnoreCase) || !Wanted(id) || e.LanPort is <= 0 or > 65535) { continue; }
+                    if (!OrbitRegistry.IsAlive(e.Pid, e.ProcessStartUtc)) { continue; }
+                    list.Add(new OrbitFound { AppId = id, Name = e.Name, Version = e.Version, Machine = self.Machine, Port = e.LanPort, Fingerprint = side.Fingerprint });
+                }
+            } catch (Exception) {
+                // the Orbit file can't be read just now: answer for this app only
+            }
+            return list;
+        }
+
         public async ValueTask DisposeAsync() {
             await StopLanAsync().ConfigureAwait(false);
             if (listener == null) { return; }
@@ -366,7 +448,7 @@ namespace ArtTrail.Orbit {
             try {
                 registry.Update(d => {
                     if (d.Apps.TryGetValue(self.AppId, out var e) && e.Pid == Environment.ProcessId) {
-                        e.Port = 0; e.Pid = 0; e.UpdatedUtc = DateTime.UtcNow;
+                        e.Port = 0; e.Pid = 0; e.LanPort = 0; e.UpdatedUtc = DateTime.UtcNow;
                     }
                 });
             } catch (Exception ex) {

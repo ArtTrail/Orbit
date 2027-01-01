@@ -191,6 +191,164 @@ var search = me.ConnectLanAsync(strayed, "FC", "FC app", default); await Task.De
 Check((await Say(await search, "h")).Text == "h", "another device answering with its fingerprint: the real computer is still found");
 fake.Dispose(); fakeOut.Dispose();
 
+// 15b. A device flooding answers that claim the real fingerprint can't crowd out the real computer
+var flood = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+flood.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); flood.Bind(new IPEndPoint(IPAddress.Loopback, basePort));
+flood.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership, new MulticastOption(IPAddress.Parse("239.255.47.61"), IPAddress.Loopback));
+var floodOut = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp); floodOut.Bind(new IPEndPoint(IPAddress.Parse("127.0.0.2"), 0));
+int flooded = 0;
+_ = Task.Run(async () => { var buf = new byte[2000]; while (true) { try {
+    var r = await flood.ReceiveFromAsync(buf, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0));
+    for (int i = 1; i <= 100; i++) {
+        await floodOut.SendToAsync(Encoding.UTF8.GetBytes($"{{\"port\":{i},\"fingerprint\":\"{fp}\",\"appId\":\"FC\",\"machine\":\"!\"}}"), SocketFlags.None, r.RemoteEndPoint); flooded++;
+    }
+} catch (ObjectDisposedException) { return; } catch (SocketException) { } } });
+var lost = new OrbitComputer { Machine = "ROG", Address = "", Fingerprint = fp, Token = pc.Token };
+OrbitPeer? foundAgain = null; try { foundAgain = await me.ConnectLanAsync(lost, "FC", "FC app", default); } catch (OrbitException) { }
+Check(foundAgain != null && flooded >= 100 && (await Say(foundAgain, "f")).Text == "f", $"100 false answers from one device with the real fingerprint: the real computer is still found ({flooded} sent)");
+var listed = await me.FindAsync("FC", default);
+Check(listed.Count(f => f.Address == "127.0.0.2") <= 8 && listed.Any(f => f.Port == fc.LanPort), "one address counts for at most 8 answers");
+flood.Dispose(); floodOut.Dispose();
+
+// 15b2. Nothing answers the network query at a typed address: the guessed port is said, with what to type
+var guessedFail = await Fails(() => me.PairAsync("127.0.0.4", "FC", "FC app", "ABCDE-12345", default));
+Check(guessedFail?.Message.Contains("didn't answer the network query") == true && guessedFail.Message.Contains("127.0.0.4:"), "no answer at a typed address: says a port was guessed and what to type: " + guessedFail?.Message);
+
+// 15b3. The guessed port is the app, but the code is wrong: the code is what's said
+{
+    var noFind = new OrbitClient(new OrbitAppInfo("Test", "Test caller", "1.0") { Machine = "OBS" }, obs, TimeSpan.FromSeconds(8),
+        new OrbitLanOptions { Listen = IPAddress.Loopback, DiscoveryPort = basePort + 60, FirstPort = fc.LanPort, PortCount = 1 });
+    (code, _) = fc.OpenPairing(); string bad = (code[0] == '2' ? "3" : "2") + code[1..];
+    var wrongAtGuess = await Fails(() => noFind.PairAsync("127.0.0.1", "FC", "FC app", bad, default));
+    Check(wrongAtGuess?.Message.StartsWith("Wrong pairing code.") == true && wrongAtGuess.Message.Contains("was guessed"), "no lookup answer, guessed port is the app, wrong code: the code first, then that the port was guessed: " + wrongAtGuess?.Message);
+    noFind.Dispose();
+}
+
+// 15b4. A forged answer from the typed address, with a dead port, arrives first: pairing still reaches the app
+{
+    var fIn = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    fIn.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); fIn.Bind(new IPEndPoint(IPAddress.Loopback, basePort));
+    fIn.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership, new MulticastOption(IPAddress.Parse("239.255.47.61"), IPAddress.Loopback));
+    var fOut = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp); fOut.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+    _ = Task.Run(async () => { var buf = new byte[2000]; while (true) { try {
+        var r = await fIn.ReceiveFromAsync(buf, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0));
+        await fOut.SendToAsync(Encoding.UTF8.GetBytes("{\"port\":1,\"fingerprint\":\"x\",\"appId\":\"FC\",\"machine\":\"ROG\"}"), SocketFlags.None, r.RemoteEndPoint);
+    } catch (ObjectDisposedException) { return; } catch (SocketException) { } } });
+    using var third2 = Client(new OrbitRegistry(Path.Combine(root, "fourth")), machine: "FOURTH");
+    (code, _) = fc.OpenPairing();
+    OrbitComputer? paired2 = null; string? why = null;
+    try { paired2 = await third2.PairAsync("127.0.0.1", "FC", "FC app", code, default); } catch (OrbitException ex) { why = ex.Message; }
+    Check(paired2?.Ports["FC"] == fc.LanPort, "a forged answer with a dead port from the typed address: pairing still reaches the app " + why);
+    fIn.Dispose(); fOut.Dispose();
+}
+
+// 15c. A query sent to the computer's address (not the group) reaches only one of the apps' sockets on the
+// shared port; whichever gets it answers for the app asked about.
+using (var ask = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)) {
+    ask.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+    int answered = 0, asked = 0;
+    foreach (var app in new[] { "FC", "VL" }) {
+        for (int i = 0; i < 10; i++) {
+            asked++;
+            await ask.SendToAsync(Encoding.UTF8.GetBytes($"{{\"orbit\":1,\"appId\":\"{app}\"}}"), SocketFlags.None, new IPEndPoint(IPAddress.Loopback, basePort));
+            var buf = new byte[4096];
+            using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            try {
+                while (true) {
+                    var r = await ask.ReceiveFromAsync(buf, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), wait.Token);
+                    var f = System.Text.Json.JsonSerializer.Deserialize<OrbitFound>(buf.AsSpan(0, r.ReceivedBytes), OrbitProtocol.Json);
+                    if (f?.AppId == app) { answered++; break; }
+                }
+            } catch (OperationCanceledException) { }
+            await Task.Delay(50);
+        }
+    }
+    Check(answered == asked, $"a query to the computer's own address is answered for each app there ({answered}/{asked})");
+}
+
+// 15c2. A query to the group reaches every app, and each answers only for itself (no N x N replies)
+using (var grp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)) {
+    grp.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+    grp.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, IPAddress.Loopback.GetAddressBytes());
+    grp.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastLoopback, true);
+    await grp.SendToAsync(Encoding.UTF8.GetBytes("{\"orbit\":1,\"appId\":\"VL\"}"), SocketFlags.None, new IPEndPoint(OrbitLanOptions.Group, basePort));
+    int vlAnswers = 0; var gb = new byte[4096];
+    using var gw = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+    try { while (true) { var r = await grp.ReceiveFromAsync(gb, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), gw.Token); if (System.Text.Json.JsonSerializer.Deserialize<OrbitFound>(gb.AsSpan(0, r.ReceivedBytes), OrbitProtocol.Json)?.AppId == "VL") { vlAnswers++; } } }
+    catch (OperationCanceledException) { }
+    Check(vlAnswers == 1, $"a group query for one app gets one answer, not one from every app ({vlAnswers})");
+}
+
+// 15c3. An app with only the network side on is listed and answered for by the others
+var lanOnly = Server("LO", rog, "ROG"); lanOnly.StartLan();
+Check(rog.Read().Apps.TryGetValue("LO", out var loE) && loE.LanPort == lanOnly.LanPort && loE.Port == 0, "network side on, same-PC side off: the app is in orbit.json with its network port");
+await Task.Delay(1200);
+using (var ask2 = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)) {
+    ask2.Bind(new IPEndPoint(IPAddress.Loopback, 0)); int hits = 0;
+    for (int i = 0; i < 10; i++) {
+        await ask2.SendToAsync(Encoding.UTF8.GetBytes("{\"orbit\":1,\"appId\":\"LO\"}"), SocketFlags.None, new IPEndPoint(IPAddress.Loopback, basePort));
+        var b2 = new byte[4096]; using var w2 = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        try { var r = await ask2.ReceiveFromAsync(b2, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), w2.Token); if (System.Text.Json.JsonSerializer.Deserialize<OrbitFound>(b2.AsSpan(0, r.ReceivedBytes), OrbitProtocol.Json)?.Port == lanOnly.LanPort) { hits++; } } catch (OperationCanceledException) { }
+        await Task.Delay(50);
+    }
+    Check(hits == 10, $"queries to the computer's address for a network-only app are answered ({hits}/10)");
+}
+await lanOnly.DisposeAsync();
+Check(rog.Read().Apps["LO"].LanPort == 0, "closing it sets its network port back to 0");
+
+// 15d. Many apps on one computer are all listed (the per-address limit counts per app)
+var many = Enumerable.Range(0, 9).Select(i => Server("M" + i, rog, "ROG")).ToList();
+foreach (var m in many) { m.Start(); m.StartLan(); }
+var all = await me.FindAsync(null, default);
+Check(Enumerable.Range(0, 9).All(i => all.Any(f => f.AppId == "M" + i)) && all.Any(f => f.AppId == "FC") && all.Any(f => f.AppId == "VL"), $"11 apps on one computer are all found ({all.Count} answers)");
+foreach (var m in many) { await m.DisposeAsync(); }
+
+// 15e. The network port stays in orbit.json: LAN started before the same-PC side; an older library wiping it
+var z = Server("Z", rog, "ROG"); z.StartLan(); z.Start();
+Check(rog.Read().Apps["Z"].LanPort == z.LanPort && z.LanPort > 0, "LAN started first, then the same-PC side: the network port is still recorded");
+rog.Update(d => d.Apps["Z"].LanPort = 0);     // what an app with an older Orbit library does when it rewrites the file
+await Task.Delay(1200);                        // past the responder's 1 s copy of the file
+await me.FindAsync("Z", default); await Task.Delay(500);
+Check(rog.Read().Apps["Z"].LanPort == z.LanPort, "a wiped network port is put back by the app itself");
+await z.DisposeAsync();
+File.WriteAllText(Path.Combine(root, "ext.json"), "");
+var ext = new OrbitRegistry(Path.Combine(root, "ext"));
+Directory.CreateDirectory(ext.Directory);
+File.WriteAllText(ext.FilePath, "{\"version\":1,\"token\":\"t\",\"later\":5,\"apps\":{\"A\":{\"name\":\"A\",\"port\":1,\"future\":\"x\"}}}");
+ext.Update(d => d.Apps["B"] = new OrbitAppEntry { Name = "B" });
+string extText = File.ReadAllText(ext.FilePath);
+Check(extText.Contains("\"later\"") && extText.Contains("\"future\""), "fields from a newer library survive a rewrite");
+
+// 15f. A flood from many addresses can't push out answers from the paired computer's own address
+var floods = new List<Socket>();
+var floodIn = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+floodIn.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); floodIn.Bind(new IPEndPoint(IPAddress.Loopback, basePort));
+floodIn.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership, new MulticastOption(IPAddress.Parse("239.255.47.61"), IPAddress.Loopback));
+for (int i = 2; i <= 181; i++) { var so = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp); so.Bind(new IPEndPoint(IPAddress.Parse("127.0.1." + (i % 250 + 2)), 0)); floods.Add(so); }
+var forged = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp); forged.Bind(new IPEndPoint(IPAddress.Loopback, 0));     // sends as the paired address itself
+int manySent = 0;
+_ = Task.Run(async () => { var buf = new byte[2000]; while (true) { try {
+    var r = await floodIn.ReceiveFromAsync(buf, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0));
+    for (int k = 1; k <= 70; k++) { await forged.SendToAsync(Encoding.UTF8.GetBytes($"{{\"port\":{k},\"fingerprint\":\"{fp}\",\"appId\":\"FC\",\"machine\":\"ROG\"}}"), SocketFlags.None, r.RemoteEndPoint); }
+    foreach (var so in floods) { for (int k = 1; k <= 2; k++) {
+        await so.SendToAsync(Encoding.UTF8.GetBytes($"{{\"port\":{k},\"fingerprint\":\"{fp}\",\"appId\":\"FC\",\"machine\":\"!\"}}"), SocketFlags.None, r.RemoteEndPoint); manySent++;
+    } }
+} catch (ObjectDisposedException) { return; } catch (SocketException) { } } });
+var wrongPort = new OrbitComputer { Machine = "ROG", Address = "127.0.0.1", Fingerprint = fp, Token = pc.Token, Ports = { ["FC"] = 1 } };
+await fc.StopLanAsync();     // the flood fills the list before the real computer answers
+{
+    var fm = typeof(OrbitClient).Assembly.GetType("ArtTrail.Orbit.OrbitFinder")!.GetMethod("FindAsync")!;
+    var t0 = (Task<List<OrbitFound>>)fm.Invoke(null, new object?[] { "FC", "127.0.0.1", TimeSpan.FromSeconds(1.5), Opt(), fp, CancellationToken.None })!;
+    await Task.Delay(150); fc.StartLan(); int rp = fc.LanPort;
+    var l0 = await t0; int idx = l0.FindIndex(f => f.Port == rp && f.Address == "127.0.0.1");
+    Check(idx >= 0 && l0.Count > 256, $"the list is full of false answers ({l0.Count}), and the paired address's own answer is still kept");
+    await fc.StopLanAsync();
+}
+var search2 = me.ConnectLanAsync(wrongPort, "FC", "FC app", default); await Task.Delay(150); fc.StartLan(); at = $"127.0.0.1:{fc.LanPort}";
+OrbitPeer? got = null; try { got = await search2; } catch (OrbitException) { }
+Check(got != null && manySent > 256 && (await Say(got, "m")).Text == "m", $"{manySent} false answers from 180 addresses: the paired address's answer still gets a place");
+floodIn.Dispose(); forged.Dispose(); foreach (var so in floods) { so.Dispose(); }
+
 // 16. A damaged pairings file is said, not taken for "not paired"
 string lanFile = Path.Combine(rog.Directory, "orbit-lan.json"), mine = Path.Combine(obs.Directory, "orbit-lan.json");
 File.WriteAllText(mine, "");

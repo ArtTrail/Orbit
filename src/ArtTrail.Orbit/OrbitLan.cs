@@ -234,16 +234,21 @@ namespace ArtTrail.Orbit {
     internal sealed class OrbitResponder : IDisposable {
         private readonly Socket socket;
         private readonly OrbitLanOptions options;
-        private readonly Func<OrbitFound> answer;
+        private readonly Func<string?, bool, IReadOnlyList<OrbitFound>> answer;
         private readonly CancellationTokenSource stop = new();
         private readonly HashSet<IPAddress> joined = new();
+        private readonly HashSet<IPAddress> own = new();     // this computer's addresses, joined to the group or not
 
-        public OrbitResponder(OrbitLanOptions options, Func<OrbitFound> answer) {
+        /// <param name="answer">The answers for the app asked for (null = all). The flag is true when the query was sent
+        /// to this computer's own address: then only one of the apps' sockets gets it, so it answers for the other apps
+        /// here too. A query to the group or broadcast reaches every app, and each answers for itself.</param>
+        public OrbitResponder(OrbitLanOptions options, Func<string?, bool, IReadOnlyList<OrbitFound>> answer) {
             this.options = options;
             this.answer = answer;
             socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             try {
                 socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);     // to see where a query was sent
                 socket.Bind(new IPEndPoint(options.Listen, options.DiscoveryPort));
             } catch { socket.Dispose(); throw; }
             Join();
@@ -257,6 +262,7 @@ namespace ArtTrail.Orbit {
         private void Join() {
             lock (joined) {
                 var now = OrbitNet.OwnAddresses(IPAddress.IsLoopback(options.Listen));
+                own.Clear(); own.UnionWith(now);
                 joined.IntersectWith(now);      // a network that went away and came back is joined again
                 foreach (var a in now.Where(a => !joined.Contains(a))) {
                     try { socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership, new MulticastOption(OrbitLanOptions.Group, a)); joined.Add(a); }
@@ -269,12 +275,16 @@ namespace ArtTrail.Orbit {
             var buf = new byte[2048];
             while (!stop.IsCancellationRequested) {
                 try {
-                    var r = await socket.ReceiveFromAsync(buf, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), stop.Token).ConfigureAwait(false);
+                    var r = await socket.ReceiveMessageFromAsync(buf, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), stop.Token).ConfigureAwait(false);
                     if (!OrbitNet.IsLocalNetwork(((IPEndPoint)r.RemoteEndPoint).Address)) { continue; }
                     var q = JsonSerializer.Deserialize<OrbitFindQuery>(buf.AsSpan(0, r.ReceivedBytes), OrbitProtocol.Json);
-                    var me = answer();
-                    if (q?.Orbit != OrbitProtocol.Version || (q.AppId != null && !q.AppId.Equals(me.AppId, StringComparison.OrdinalIgnoreCase))) { continue; }
-                    await socket.SendToAsync(JsonSerializer.SerializeToUtf8Bytes(me, OrbitProtocol.Json), SocketFlags.None, r.RemoteEndPoint, stop.Token).ConfigureAwait(false);
+                    if (q?.Orbit != OrbitProtocol.Version) { continue; }
+                    var to = r.PacketInformation.Address;
+                    bool toThisComputer;
+                    lock (joined) { toThisComputer = own.Contains(to) || IPAddress.IsLoopback(to); }
+                    foreach (var me in answer(q.AppId, toThisComputer)) {
+                        await socket.SendToAsync(JsonSerializer.SerializeToUtf8Bytes(me, OrbitProtocol.Json), SocketFlags.None, r.RemoteEndPoint, stop.Token).ConfigureAwait(false);
+                    }
                 } catch (OperationCanceledException) {
                     return;
                 } catch (ObjectDisposedException) {
@@ -298,8 +308,16 @@ namespace ArtTrail.Orbit {
         /// kept (<paramref name="fingerprint"/>: only those that claim to be that computer) for the caller to try.</summary>
         public static async Task<List<OrbitFound>> FindAsync(string? appId, string? host, TimeSpan wait, OrbitLanOptions o, string? fingerprint, CancellationToken ct) {
             var query = JsonSerializer.SerializeToUtf8Bytes(new OrbitFindQuery { Orbit = OrbitProtocol.Version, AppId = appId }, OrbitProtocol.Json);
-            const int MostAnswers = 256;
-            var found = new Dictionary<string, OrbitFound>();
+            // Answers are kept in the order they came, never sorted by what a sender says about itself. One address
+            // counts for at most MostPerApp answers about one app (a real computer sends one per app) and MostPerAddress
+            // in all, and answers from the typed or paired address itself always get a place, so a device that floods
+            // answers, even from many addresses, can't crowd out the real computer.
+            // The typed or paired address has a larger limit of its own (MostFromHost), since a forger could send with it.
+            const int MostAnswers = 256, MostPerApp = 2, MostPerAddress = 64, MostFromHost = 512;
+            var found = new List<OrbitFound>();
+            var keys = new HashSet<string>();
+            var perAddress = new Dictionary<string, int>();
+            var perApp = new Dictionary<string, int>();
             using var done = CancellationTokenSource.CreateLinkedTokenSource(ct);
             done.CancelAfter(wait);
 
@@ -308,6 +326,7 @@ namespace ArtTrail.Orbit {
                 try { direct.AddRange((await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, done.Token).ConfigureAwait(false))); }
                 catch (Exception ex) when (ex is SocketException or ArgumentException or OperationCanceledException) { ct.ThrowIfCancellationRequested(); }
             }
+            var hostAddresses = direct.Select(a => a.ToString()).ToHashSet();
 
             async Task Ask(IPAddress from) {
                 using var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
@@ -343,7 +362,20 @@ namespace ArtTrail.Orbit {
                         if (fingerprint != null && f.Fingerprint != fingerprint) { continue; }
                         f.Name = OrbitText.OneLine(f.Name ?? "", 64); f.Version = OrbitText.OneLine(f.Version ?? "", 64); f.Machine = OrbitText.OneLine(f.Machine ?? "", 64);
                         f.Address = ((IPEndPoint)r.RemoteEndPoint).Address.ToString();
-                        lock (found) { if (found.Count < MostAnswers) { found.TryAdd($"{f.Address}:{f.Port}|{f.Fingerprint}|{f.AppId}", f); } }
+                        if (appId != null && !f.AppId.Equals(appId, StringComparison.OrdinalIgnoreCase)) { continue; }
+                        lock (found) {
+                            string key = $"{f.Address}:{f.Port}|{f.Fingerprint}|{f.AppId}", app = $"{f.Address}|{f.AppId.ToUpperInvariant()}";
+                            if (keys.Contains(key)) { continue; }
+                            bool fromHost = hostAddresses.Contains(f.Address);
+                            if (!fromHost && found.Count >= MostAnswers) { continue; }
+                            perAddress.TryGetValue(f.Address, out int n); perApp.TryGetValue(app, out int m);
+                            // The typed or paired address is exempt from the per-app limit: answers forged with it as
+                            // sender could otherwise take its places before the real one arrives.
+                            if (fromHost ? n >= MostFromHost : (n >= MostPerAddress || m >= MostPerApp)) { continue; }
+                            perAddress[f.Address] = n + 1; perApp[app] = m + 1;
+                            keys.Add(key);
+                            found.Add(f);
+                        }
                     } catch (OperationCanceledException) { break; }
                     catch (Exception ex) when (ex is SocketException or JsonException) { }
                 }
@@ -354,7 +386,7 @@ namespace ArtTrail.Orbit {
             if (direct.Count > 0) { from.Add(IPAddress.Any); }
             await Task.WhenAll(from.Select(Ask)).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            lock (found) { return found.Values.OrderBy(f => f.Machine, StringComparer.OrdinalIgnoreCase).ThenBy(f => f.Name).ToList(); }
+            lock (found) { return found.ToList(); }
         }
     }
 }

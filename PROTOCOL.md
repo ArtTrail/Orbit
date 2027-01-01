@@ -65,7 +65,7 @@ The reply is always HTTP 200 for a call that was read:
 { "ok": false, "error": { "code": "refused", "message": "Can't open D:\\NINA Acquisitions\\HD 260655." } }
 ```
 
-Error codes: `not_supported` (capability or version not offered), `bad_args`, `refused` (understood, but won't do it now), `unauthorized`, `internal`. The `message` is written for the user and shown as it is.
+Error codes: `not_supported` (capability or version not offered), `bad_args`, `refused` (understood, but won't do it now), `unauthorized`, `internal`, `not_pairing` (a pairing request to an app that isn't showing a code, or whose code ran out). The `message` is written for the user and shown as it is.
 
 Callers ask for the capability list first and give a clear "may need updating" message when what they need is missing. A capability's version only changes when its arguments or result change in a way old callers can't handle; an app may offer several versions at once.
 
@@ -91,6 +91,8 @@ A file that is there but can't be read must not be treated as "not paired". A da
 ### Finding apps
 
 UDP port 47610, IPv4. A caller sends `{"orbit":1,"appId":"FITSCalibrator"}` (`appId` left out = every app) to the group 239.255.47.61, to 255.255.255.255, and to a typed address if there is one. Each app answers the sender with `{"appId","name","version","machine","port","fingerprint"}`. Answers are hints: nothing in them is trusted until pairing, or the stored fingerprint, has proved it. Any device can answer with someone else's fingerprint, so a caller tries every different answer, not just the first. If a paired computer doesn't answer at its last address, it is looked for by fingerprint.
+
+Every app on a computer binds the same UDP port. Windows hands a query sent to the computer's own address (not the group or broadcast) to only one of those sockets, so an app that gets a query sent to the computer's own address answers for every app on its computer that is running and answering other computers. A query to the group or broadcast reaches every app, and each answers only for itself. Each app records its network port as `lanPort` in its orbit.json entry while it answers (0 otherwise); all apps of a computer share its certificate, so the fingerprint is the same. A caller keeps answers in the order they arrive, never sorted by what a sender says about itself, counts at most 2 answers per sending address and app (a real computer sends one per app), keeps answers from the typed or paired address itself under a separate, larger limit (512, outside the total and per-app limits), and tries them all, at most 32 at a time, that address first, stopping at the first that works, so a device that floods answers can't crowd out the real one. Apps keep fields of orbit.json they don't know when they rewrite it; an app that finds its `lanPort` missing puts it back (at most once a minute, and not while another running copy of it holds the entry); an app clears its `lanPort` when it stops answering other computers, retrying if the file is held, and when it closes. Pairing likewise tries each place that answered from the typed address, passing over any that doesn't answer or isn't showing a code; a wrong code ends it. If a typed address gives no answer, the caller may try the first port (47611); if that fails it gives the answer it got, says the port was guessed, and asks for the address with its port.
 
 ### Pairing
 
